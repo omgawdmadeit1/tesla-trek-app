@@ -90,6 +90,11 @@ platform :ios do
       distribution_identity = identity_dump[/"(Apple Distribution:[^"]+)"/, 1]
       UI.user_error!("The distribution certificate is not in the temporary keychain") if distribution_identity.to_s.empty?
 
+      # Delete only INVALID/EXPIRED profiles that carry our exact names, so sigh can
+      # create (once) a profile with the exact name and reuse it on later runs.
+      # Never touches certificates.
+      clear_invalid_profiles(names: ["tr3k-appstore", "tr3k-liveactivity-appstore", "tr3k-widget-appstore"])
+
       # Omit development and adhoc. Passing false still counts as setting
       # both options, and sigh rejects that pair. Defaults are the App Store profile.
       sigh(
@@ -97,7 +102,8 @@ platform :ios do
         app_identifier: app_identifier,
         team_id: team_id,
         platform: "ios",
-        force: true,
+        # Reuse the existing ACTIVE profile when it already covers the stored certificate.
+        force: false,
         cert_id: cert_id,
         provisioning_name: profile_name,
         ignore_profiles_with_different_name: true,
@@ -116,7 +122,8 @@ platform :ios do
         app_identifier: live_activity_id,
         team_id: team_id,
         platform: "ios",
-        force: true,
+        # Reuse the existing ACTIVE profile when it already covers the stored certificate.
+        force: false,
         cert_id: cert_id,
         provisioning_name: "tr3k-liveactivity-appstore",
         ignore_profiles_with_different_name: true,
@@ -132,7 +139,8 @@ platform :ios do
         app_identifier: widget_id,
         team_id: team_id,
         platform: "ios",
-        force: true,
+        # Reuse the existing ACTIVE profile when it already covers the stored certificate.
+        force: false,
         cert_id: cert_id,
         provisioning_name: "tr3k-widget-appstore",
         ignore_profiles_with_different_name: true,
@@ -362,44 +370,51 @@ platform :ios do
   end
 
   private_lane :install_distribution_certificate do |options|
-    attempts = 0
-    begin
-      attempts += 1
-      cert(
-        api_key: options[:api_key],
-        team_id: options[:team_id],
-        development: false,
-        generate_apple_certs: true,
-        force: false,
-        keychain_path: options[:keychain_path],
-        keychain_password: options[:keychain_password],
-        output_path: options[:signing_dir],
-        platform: "ios"
-      )
-    rescue StandardError => error
-      reached_limit = error.message.to_s.include?("maximum number of available")
-      raise unless attempts == 1 && reached_limit
-
-      revoked = revoke_one_distribution_certificate
-      UI.important("Revoked distribution certificate #{revoked}. Its private key is not on this runner, so it could not sign the build.")
-      retry
+    # One stored Apple Distribution certificate (.p12 in repo secrets).
+    # This lane never creates or revokes certificates. See docs/SIGNING.md.
+    p12_b64 = ENV["DIST_CERT_P12_BASE64"].to_s.strip
+    p12_password = ENV["DIST_CERT_PASSWORD"].to_s
+    if p12_b64.empty?
+      UI.user_error!("Missing DIST_CERT_P12_BASE64 / DIST_CERT_PASSWORD secrets. See docs/SIGNING.md. This lane never creates or revokes certificates.")
     end
 
+    require "base64"
+    p12_path = File.join(options[:signing_dir], "dist.p12")
+    File.binwrite(p12_path, Base64.decode64(p12_b64))
+    File.chmod(0o600, p12_path)
+    begin
+      sh("security", "import", p12_path, "-k", options[:keychain_path], "-P", p12_password,
+         "-T", "/usr/bin/codesign", "-T", "/usr/bin/security", log: false)
+    ensure
+      FileUtils.rm_f(p12_path)
+    end
     sh(
       "security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k #{options[:keychain_password].shellescape} #{options[:keychain_path].shellescape}",
       log: false
     )
+
+    # Match the imported certificate to its App Store Connect id by serial number.
+    pem = sh("security", "find-certificate", "-a", "-c", "Apple Distribution", "-p", options[:keychain_path], log: false)
+    require "openssl"
+    serials = pem.scan(/-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----/m).map do |c|
+      OpenSSL::X509::Certificate.new(c).serial.to_s(16).upcase.sub(/\A0+/, "")
+    end
+    UI.user_error!("The .p12 does not contain an Apple Distribution certificate") if serials.empty?
+    match = Spaceship::ConnectAPI::Certificate.all(filter: { certificateType: "DISTRIBUTION" }).find do |c|
+      serials.include?(c.serial_number.to_s.upcase.sub(/\A0+/, ""))
+    end
+    UI.user_error!("The stored certificate is not an active Distribution certificate in the team (expired or revoked?). Rotate it per docs/SIGNING.md.") if match.nil?
+    lane_context[SharedValues::CERT_CERTIFICATE_ID] = match.id
+    UI.success("Using stored distribution certificate #{match.id}.")
   end
 
-  private_lane :revoke_one_distribution_certificate do
-    certificates = Spaceship::ConnectAPI::Certificate.all(filter: { certificateType: "DISTRIBUTION" })
-    UI.user_error!("No distribution certificate is available to replace.") if certificates.empty?
-
-    # The newest certificate is the one a previous runner created and then
-    # discarded with its keychain. Older certificates stay in place.
-    target = certificates.max_by { |certificate| certificate.expiration_date.to_s }
-    certificate_id = target.id
-    target.delete!
-    certificate_id
+  private_lane :clear_invalid_profiles do |options|
+    names = options[:names]
+    Spaceship::ConnectAPI::Profile.all(filter: { profileType: "IOS_APP_STORE" }).each do |profile|
+      next unless names.include?(profile.name)
+      next if profile.profile_state == "ACTIVE"
+      UI.message("Deleting #{profile.profile_state} profile #{profile.name} (#{profile.id})")
+      profile.delete!
+    end
   end
 end
