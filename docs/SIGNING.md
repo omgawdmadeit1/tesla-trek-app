@@ -11,5 +11,5 @@
 ## Rotating (before 2027-12-01, or if the cert is revoked)
 1. `openssl genrsa -out dist.key 2048`; `openssl req -new -key dist.key -out dist.csr -subj "/CN=Joseph Taylor/C=US"`.
 2. POST the CSR to the App Store Connect API `certificates` (type `DISTRIBUTION`). If at the limit, revoke only a certificate whose private key nobody holds.
-3. Build a .p12 (`openssl pkcs12 -export -legacy ...`) with a random password; `gh secret set` both secrets (stdin, never echo) on BOTH echo-rhythm and tesla-trek-app.
+3. Build a .p12 (`openssl pkcs12 -export -legacy ...`) with a random password; `gh secret set` both secrets (stdin, never echo) on BOTH echo-rhythm and this repo.
 4. The next run recreates the profiles automatically.
